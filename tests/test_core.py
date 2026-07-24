@@ -8,6 +8,7 @@ import shutil
 from types import SimpleNamespace
 import urllib.error
 
+import discord
 import pytest
 from claude_agent_sdk import ResultMessage
 from openai_codex import ApprovalMode, Sandbox
@@ -462,6 +463,9 @@ def test_transition_reports_discord_sync_failure_after_markdown_is_saved(
         class FakeThread:
             id = 200
 
+            async def send(self, message: str) -> None:
+                messages.append(message)
+
         class FakeResponse:
             async def defer(self, **_: object) -> None:
                 return None
@@ -492,26 +496,28 @@ def test_transition_reports_discord_sync_failure_after_markdown_is_saved(
     asyncio.run(run())
 
 
-def test_status_sync_updates_both_forums_and_preserves_type_tags(
+def test_complete_sync_closes_both_forums_and_preserves_type_tags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def run() -> None:
         bot = ProjectManagerBot(Settings("token", tmp_path / "tags.json", "", "", ""))
         bug = SimpleNamespace(name="Bug")
         new = SimpleNamespace(name="New")
-        triaged = SimpleNamespace(name="Triaged")
+        complete = SimpleNamespace(name="Complete")
 
         class FakeForum:
-            available_tags = (new, triaged)
+            available_tags = (new, complete)
 
         class FakeThread:
             def __init__(self) -> None:
                 self.parent = FakeForum()
                 self.applied_tags = (bug, new)
                 self.edited_tags: list[object] = []
+                self.archived = False
 
-            async def edit(self, *, applied_tags: list[object]) -> None:
+            async def edit(self, *, applied_tags: list[object], archived: bool) -> None:
                 self.edited_tags = applied_tags
+                self.archived = archived
 
         public = FakeThread()
         developer = FakeThread()
@@ -521,10 +527,12 @@ def test_status_sync_updates_both_forums_and_preserves_type_tags(
         monkeypatch.setattr(bot, "get_channel", channels.get)
 
         await bot.sync_forum_status(
-            SimpleNamespace(source_thread_id=100, developer_thread_id=200, status="Triaged")
+            SimpleNamespace(source_thread_id=100, developer_thread_id=200, status="Complete")
         )
-        assert [tag.name for tag in public.edited_tags] == ["Bug", "Triaged"]
-        assert [tag.name for tag in developer.edited_tags] == ["Bug", "Triaged"]
+        assert [tag.name for tag in public.edited_tags] == ["Bug", "Complete"]
+        assert [tag.name for tag in developer.edited_tags] == ["Bug", "Complete"]
+        assert public.archived
+        assert developer.archived
         await bot.close()
 
     asyncio.run(run())
@@ -926,3 +934,33 @@ def test_all_slash_commands_register(tmp_path: Path) -> None:
         "project",
         "rebuild",
     }
+
+
+def test_joining_guild_syncs_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def join() -> tuple[list[int], list[int]]:
+        settings = Settings(
+            "token",
+            tmp_path / "commands.json",
+            "key",
+            "model",
+            "https://example.invalid",
+        )
+        bot = ProjectManagerBot(settings)
+        copied: list[int] = []
+        synced: list[int] = []
+
+        def copy_global_to(*, guild: discord.abc.Snowflake) -> None:
+            copied.append(guild.id)
+
+        async def sync(*, guild: discord.abc.Snowflake) -> None:
+            synced.append(guild.id)
+
+        monkeypatch.setattr(bot.tree, "copy_global_to", copy_global_to)
+        monkeypatch.setattr(bot.tree, "sync", sync)
+        await bot.on_guild_join(discord.Object(id=123))
+        await bot.close()
+        return copied, synced
+
+    assert asyncio.run(join()) == ([123], [123])

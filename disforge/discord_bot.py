@@ -205,12 +205,23 @@ class ProjectManagerBot(commands.Bot):
         await self.add_cog(ProjectManagerCommands(self))
         if self.settings.test_guild_id:
             guild = discord.Object(id=self.settings.test_guild_id)
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
+            await self._sync_commands_to_guild(guild)
             LOG.info("Synced commands to test guild %s", self.settings.test_guild_id)
         else:
             await self.tree.sync()
             LOG.info("Synced global commands")
+
+    async def _sync_commands_to_guild(self, guild: discord.abc.Snowflake) -> None:
+        self.tree.copy_global_to(guild=guild)
+        await self.tree.sync(guild=guild)
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        try:
+            await self._sync_commands_to_guild(guild)
+        except discord.HTTPException:
+            LOG.exception("Could not sync commands to joined guild %s", guild.id)
+            return
+        LOG.info("Synced commands to joined guild %s", guild.id)
 
     async def on_ready(self) -> None:
         LOG.info("DisForge connected as %s", self.user)
@@ -243,7 +254,11 @@ class ProjectManagerBot(commands.Bot):
             None,
         )
         if status_tag:
-            await channel.edit(applied_tags=[*kept, status_tag])
+            tags = [*kept, status_tag]
+            if status == "Complete":
+                await channel.edit(applied_tags=tags, archived=True)
+            else:
+                await channel.edit(applied_tags=tags)
 
     async def sync_forum_status(self, issue: Issue) -> None:
         await self._sync_thread_status(issue.developer_thread_id, issue.status)
@@ -393,6 +408,10 @@ class ProjectManagerCommands(commands.Cog):
         except (KeyError, RuntimeError, ValueError, OSError) as error:
             await interaction.followup.send(str(error), ephemeral=True)
             return
+        await interaction.channel.send(
+            f"**{updated.issue_key} status:** {issue.status} → **{updated.status}** "
+            f"(approved by {interaction.user.mention})"
+        )
         try:
             await self.bot.sync_issue_message(updated)
         except discord.HTTPException:
@@ -402,10 +421,6 @@ class ProjectManagerCommands(commands.Cog):
                 ephemeral=True,
             )
             return
-        await interaction.channel.send(
-            f"**{updated.issue_key} status:** {issue.status} → **{updated.status}** "
-            f"(approved by {interaction.user.mention})"
-        )
         await interaction.followup.send(f"Moved {updated.issue_key} to {updated.status}.", ephemeral=True)
 
     @app_commands.command(
